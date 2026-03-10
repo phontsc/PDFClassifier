@@ -30,7 +30,11 @@ interface PDFFile {
   error?: string;
   handle?: FileSystemFileHandle;
   file?: File;
+  hash?: string;
 }
+
+// Cache structure: { [hash]: 'text' | 'image' }
+const CACHE_KEY = 'pdf_classifier_cache';
 
 export default function App() {
   const [files, setFiles] = useState<PDFFile[]>([]);
@@ -39,6 +43,30 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'text' | 'image'>('all');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const individualFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Helper to get/set cache
+  const getCache = (): Record<string, 'text' | 'image'> => {
+    try {
+      return JSON.parse(localStorage.getItem(CACHE_KEY) || '{}');
+    } catch {
+      return {};
+    }
+  };
+
+  const setCacheItem = (hash: string, type: 'text' | 'image') => {
+    const cache = getCache();
+    cache[hash] = type;
+    localStorage.setItem(CACHE_KEY, JSON.stringify(cache));
+  };
+
+  // Compute SHA-256 hash of a file
+  const computeHash = async (file: File): Promise<string> => {
+    const buffer = await file.arrayBuffer();
+    const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
+    const hashArray = Array.from(new Uint8Array(hashBuffer));
+    return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+  };
 
   const scanDirectory = async (directoryHandle: FileSystemDirectoryHandle, currentPath = '') => {
     const pdfFiles: PDFFile[] = [];
@@ -84,25 +112,27 @@ export default function App() {
     }
   };
 
-  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>, isIndividual = false) => {
     const fileList = e.target.files;
     if (!fileList) return;
 
     setIsScanning(true);
     const pdfFiles: PDFFile[] = [];
+    const cache = getCache();
+
     for (let i = 0; i < fileList.length; i++) {
       const file = fileList[i];
       if (file.name.toLowerCase().endsWith('.pdf')) {
         pdfFiles.push({
           name: file.name,
-          path: file.webkitRelativePath || file.name,
+          path: isIndividual ? file.name : (file.webkitRelativePath || file.name),
           type: 'unknown',
           status: 'pending',
           file: file
         });
       }
     }
-    setFiles(pdfFiles);
+    setFiles(prev => isIndividual ? [...prev, ...pdfFiles] : pdfFiles);
     setIsScanning(false);
   };
 
@@ -111,6 +141,21 @@ export default function App() {
       setFiles(prev => prev.map(f => f.path === pdfFile.path ? { ...f, status: 'processing' } : f));
       
       const file = pdfFile.file || await pdfFile.handle!.getFile();
+      
+      // 1. Check Hash Cache first
+      const hash = await computeHash(file);
+      const cache = getCache();
+      
+      if (cache[hash]) {
+        setFiles(prev => prev.map(f => 
+          f.path === pdfFile.path 
+            ? { ...f, type: cache[hash], status: 'completed', hash } 
+            : f
+        ));
+        return;
+      }
+
+      // 2. Perform Analysis if not in cache
       const arrayBuffer = await file.arrayBuffer();
       const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
       const pdf = await loadingTask.promise;
@@ -130,9 +175,12 @@ export default function App() {
         }
       }
 
+      const finalType = hasText ? 'text' : 'image';
+      setCacheItem(hash, finalType);
+
       setFiles(prev => prev.map(f => 
         f.path === pdfFile.path 
-          ? { ...f, type: hasText ? 'text' : 'image', status: 'completed' } 
+          ? { ...f, type: finalType, status: 'completed', hash } 
           : f
       ));
     } catch (err) {
@@ -189,13 +237,29 @@ export default function App() {
             <input
               type="file"
               ref={fileInputRef}
-              onChange={handleFileInputChange}
+              onChange={(e) => handleFileInputChange(e)}
               // @ts-ignore
               webkitdirectory=""
               directory=""
               multiple
               className="hidden"
             />
+            <input
+              type="file"
+              ref={individualFileInputRef}
+              onChange={(e) => handleFileInputChange(e, true)}
+              accept=".pdf"
+              multiple
+              className="hidden"
+            />
+            <button
+              onClick={() => individualFileInputRef.current?.click()}
+              disabled={isScanning || isClassifying}
+              className="flex items-center gap-2 px-4 py-2 bg-white border border-[#141414]/10 rounded-full text-sm font-medium hover:bg-[#F5F5F4] transition-all disabled:opacity-50"
+            >
+              <FileText size={16} />
+              Upload Files
+            </button>
             <button
               onClick={handleSelectFolder}
               disabled={isScanning || isClassifying}
@@ -220,6 +284,19 @@ export default function App() {
 
       <main className="max-w-7xl mx-auto px-6 py-8">
         {/* Stats Grid */}
+        <div className="mb-8 p-4 bg-emerald-50 border border-emerald-100 rounded-2xl flex items-center gap-4">
+          <div className="w-10 h-10 rounded-full bg-emerald-500/10 flex items-center justify-center text-emerald-600">
+            <CheckCircle2 size={20} />
+          </div>
+          <div>
+            <h3 className="text-sm font-semibold text-emerald-900">Privacy Guaranteed</h3>
+            <p className="text-xs text-emerald-700 opacity-80">
+              Files are processed locally in your browser. No data is uploaded to any server. 
+              We use file hashes to cache results locally on your device for faster repeated scans.
+            </p>
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-8">
           {[
             { label: 'Total Files', value: stats.total, icon: FileText, color: 'text-blue-600' },
