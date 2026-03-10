@@ -1,0 +1,5 @@
+{
+  "name": "PDF Text Classifier",
+  "description": "Classify local PDF files into text-based or image-only (scanned) categories by analyzing their layers.",
+  "requestFramePermissions": []
+}
